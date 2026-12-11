@@ -34,6 +34,8 @@
 #include <qmimedatabase.h>
 #if defined(Q_OS_MACOS)
 #include "widgets/capture/capturewidget.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <ImageIO/ImageIO.h>
 #include <QUtiMimeConverter>
 
 namespace {
@@ -86,11 +88,133 @@ public:
     }
 };
 
-// Converters must be created after QGuiApplication; the instance registers
-// itself globally and lives for the rest of the process.
-void ensureEncodedImageUtiConverter()
+// Releases a Core Foundation reference when it goes out of scope.
+template<typename T>
+struct CFOwned
 {
-    static EncodedImageUtiConverter converter;
+    explicit CFOwned(T ref)
+      : ref(ref)
+    {}
+    ~CFOwned()
+    {
+        if (ref != nullptr) {
+            CFRelease(ref);
+        }
+    }
+    CFOwned(const CFOwned&) = delete;
+    CFOwned& operator=(const CFOwned&) = delete;
+
+    T ref;
+};
+
+// Re-encodes PNG/JPEG bytes as TIFF with ImageIO alone, so no QImage is ever
+// wrapped in a CGImage.
+QByteArray encodedToTiff(const QByteArray& encoded)
+{
+    if (encoded.isEmpty()) {
+        return {};
+    }
+    const CFOwned<CFDataRef> input(CFDataCreateWithBytesNoCopy(
+      nullptr,
+      reinterpret_cast<const UInt8*>(encoded.constData()),
+      encoded.size(),
+      kCFAllocatorNull));
+    if (input.ref == nullptr) {
+        return {};
+    }
+    const CFOwned<CGImageSourceRef> source(
+      CGImageSourceCreateWithData(input.ref, nullptr));
+    if (source.ref == nullptr) {
+        return {};
+    }
+    const CFOwned<CGImageRef> image(
+      CGImageSourceCreateImageAtIndex(source.ref, 0, nullptr));
+    if (image.ref == nullptr) {
+        return {};
+    }
+    const CFOwned<CFMutableDataRef> output(CFDataCreateMutable(nullptr, 0));
+    if (output.ref == nullptr) {
+        return {};
+    }
+    const CFOwned<CGImageDestinationRef> destination(
+      CGImageDestinationCreateWithData(
+        output.ref, CFSTR("public.tiff"), 1, nullptr));
+    if (destination.ref == nullptr) {
+        return {};
+    }
+    CGImageDestinationAddImage(destination.ref, image.ref, nullptr);
+    if (!CGImageDestinationFinalize(destination.ref)) {
+        return {};
+    }
+    return QByteArray(
+      reinterpret_cast<const char*>(CFDataGetBytePtr(output.ref)),
+      CFDataGetLength(output.ref));
+}
+
+// Carries the encoded capture bytes; published only as public.tiff.
+const QString kTiffSourceMime =
+  QStringLiteral("application/x-flameshot-tiff-source");
+
+// Qt's built-in TIFF converter (QMacMimeTiff, unchanged up to Qt 6.11 and
+// dev) passes qt_mac_toCGImage(img) straight to CGImageDestinationAddImage
+// and never releases it. Each time another app reads public.tiff from the
+// pasteboard — a paste, or a clipboard manager such as Maccy reading every
+// new item — one CGImage leaks, and it pins a full-resolution copy of the
+// capture for the life of the daemon. So the clipboard never gets a QImage
+// (no setImageData) and this converter builds the TIFF from the encoded
+// bytes instead.
+class TiffFromEncodedConverter : public QUtiMimeConverter
+{
+public:
+    QString utiForMime(const QString& mime) const override
+    {
+        if (mime == kTiffSourceMime) {
+            return QStringLiteral("public.tiff");
+        }
+        return {};
+    }
+
+    // canConvert() compares against this, so it must answer for public.tiff.
+    QString mimeForUti(const QString& uti) const override
+    {
+        if (uti == QLatin1String("public.tiff")) {
+            return kTiffSourceMime;
+        }
+        return {};
+    }
+
+    QList<QByteArray> convertFromMime(const QString& mime,
+                                      const QVariant& data,
+                                      const QString& uti) const override
+    {
+        if (!canConvert(mime, uti)) {
+            return {};
+        }
+        const QByteArray tiff = encodedToTiff(data.toByteArray());
+        if (tiff.isEmpty()) {
+            return {};
+        }
+        return { tiff };
+    }
+
+    // Outgoing only: reading TIFF back stays with Qt's own converter.
+    QVariant convertToMime(const QString& mime,
+                           const QList<QByteArray>& data,
+                           const QString& uti) const override
+    {
+        Q_UNUSED(mime)
+        Q_UNUSED(data)
+        Q_UNUSED(uti)
+        return {};
+    }
+};
+
+// Converters must be created after QGuiApplication; each instance registers
+// itself globally and lives for the rest of the process.
+void ensureMacClipboardConverters()
+{
+    static EncodedImageUtiConverter encodedConverter;
+    static TiffFromEncodedConverter tiffConverter;
 }
 } // namespace
 #endif
@@ -219,11 +343,11 @@ void saveToClipboardMime(const QPixmap& capture, const QString& imageType)
 
 #if defined(Q_OS_MACOS)
         // Publish the encoded bytes first (as public.png / public.jpeg) so
-        // apps pick them over TIFF, then setImageData for a public.tiff
-        // fallback that macOS can always access.
-        ensureEncodedImageUtiConverter();
+        // apps pick them over TIFF, then the same bytes again for a
+        // public.tiff fallback. Not setImageData: see TiffFromEncodedConverter.
+        ensureMacClipboardConverters();
         mimeData->setData("image/" + imageType, array);
-        mimeData->setImageData(formattedPixmap.toImage());
+        mimeData->setData(kTiffSourceMime, array);
         QApplication::clipboard()->setMimeData(mimeData);
 #elif defined(USE_WAYLAND_CLIPBOARD)
         if (QGuiApplication::platformName() == "wayland") {

@@ -238,6 +238,8 @@ if (APPLE)
     target_link_libraries(
             flameshot
             qhotkey
+            "-framework CoreFoundation"
+            "-framework ImageIO"
     )
 endif ()
 
